@@ -8,6 +8,8 @@
 //   models/embed.onnx  input  image     float32 [N,3,224,224]  (RGB, 0..1)
 //                      output embedding float32 [N,dim]        (L2-normalised)
 //   models/det.onnx    input  image float32 [1,3,384,640]; outputs hm, wh, off
+//                      and (optional) quad [1,8,48,80]: the 4 card corners (TL,TR,BR,BL of the
+//                      upright card) as (corner - centre) / (w, h). Older models have no quad.
 
 import * as ort from '../lib/ort/ort.wasm.min.mjs';
 
@@ -134,6 +136,7 @@ export class Engine {
     const hm = out.hm.data;
     const wh = out.wh.data;
     const off = out.off.data;
+    const quad = out.quad ? out.quad.data : null;
     const [, C, H, W] = out.hm.dims;
     const HW = H * W;
     const boxes = [];
@@ -147,7 +150,16 @@ export class Engine {
         const h = Math.exp(wh[HW + i]) * STRIDE;
         const cx = (gx + off[i]) * STRIDE;
         const cy = (gy + off[HW + i]) * STRIDE;
-        boxes.push({ x0: cx - w / 2, y0: cy - h / 2, x1: cx + w / 2, y1: cy + h / 2, score: s, cls: c });
+        const box = { x0: cx - w / 2, y0: cy - h / 2, x1: cx + w / 2, y1: cy + h / 2, score: s, cls: c };
+        if (quad && c === 0) {
+          // corners in input pixels: [x0,y0, x1,y1, x2,y2, x3,y3] = TL, TR, BR, BL
+          box.quad = new Array(8);
+          for (let k = 0; k < 4; k++) {
+            box.quad[2 * k] = cx + quad[2 * k * HW + i] * w;
+            box.quad[2 * k + 1] = cy + quad[(2 * k + 1) * HW + i] * h;
+          }
+        }
+        boxes.push(box);
       }
     }
     const kept = nms(boxes, 0.6);

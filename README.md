@@ -33,9 +33,12 @@ toggles, and "work on any site with a video" (asks Chrome for all-sites permissi
 
 ## Known limits
 
-- `models/det.onnx` (card detector) is carried over from the SWU extension. One Piece
-  cards share the 63×88 mm format so it may work, but it was trained on SWU; test it on
-  real streams. Retraining it needs labelled One Piece stream frames.
+- `models/det.onnx` (card detector) is now a CenterNet trained specifically on One Piece
+  cards (`tools/finetune_detector_quad.py`), with synthetic data only (cards composited
+  onto backgrounds, no manual labelling needed). Synthetic validation: P/R@0.5 ≈ 99.5%,
+  corner error ≈ 8.4% of card height. Not yet confirmed against real streams — test it
+  and compare with `models/old/det.onnx` (the old SWU-derived detector, kept as a
+  fallback) if recognition regresses.
 - Prices: only TCGplayer USD via the community API optcgapi.com (undocumented schema,
   incomplete coverage, **unverified**). Liga One Piece and Cardmarket have no public price
   API, so choosing them shows the TCGplayer price converted to your currency (marked

@@ -172,6 +172,94 @@
   // compression compared with the clean digital scans the database was built
   // from. A simple percentile luma stretch pulls them back toward full
   // contrast before identification, without needing a different model.
+  // BEGIN quad-warp
+  // Unit square -> quad (Heckbert). quad = [x0,y0,x1,y1,x2,y2,x3,y3] = TL, TR, BR, BL.
+  function quadHomography(q) {
+    const [x0, y0, x1, y1, x2, y2, x3, y3] = q;
+    const sx = x0 - x1 + x2 - x3;
+    const sy = y0 - y1 + y2 - y3;
+    if (Math.abs(sx) < 1e-9 && Math.abs(sy) < 1e-9) {
+      return [x1 - x0, x3 - x0, x0, y1 - y0, y3 - y0, y0, 0, 0];
+    }
+    const dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2;
+    const den = dx1 * dy2 - dx2 * dy1;
+    if (Math.abs(den) < 1e-9) return null;
+    const g = (sx * dy2 - dx2 * sy) / den;
+    const h = (dx1 * sy - sx * dy1) / den;
+    return [x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h];
+  }
+
+  // Is the detector's quad a plausible card? (convex, card-like proportions, mostly in frame)
+  function quadUsable(q, W, H) {
+    if (!q || q.length !== 8 || q.some((v) => !Number.isFinite(v))) return false;
+    let sign = 0;
+    for (let k = 0; k < 4; k++) {
+      const ax = q[2 * ((k + 1) % 4)] - q[2 * k], ay = q[2 * ((k + 1) % 4) + 1] - q[2 * k + 1];
+      const bx = q[2 * ((k + 2) % 4)] - q[2 * ((k + 1) % 4)], by = q[2 * ((k + 2) % 4) + 1] - q[2 * ((k + 1) % 4) + 1];
+      const cr = ax * by - ay * bx;
+      if (cr === 0 || (sign !== 0 && Math.sign(cr) !== sign)) return false;
+      sign = Math.sign(cr);
+    }
+    const d = (i, j) => Math.hypot(q[2 * i] - q[2 * j], q[2 * i + 1] - q[2 * j + 1]);
+    const wE = (d(1, 0) + d(2, 3)) / 2;
+    const hE = (d(3, 0) + d(2, 1)) / 2;
+    if (wE < 12 || hE < 12) return false;
+    const ratio = hE / wE;                       // real card: 88/63 = 1.40
+    if (ratio < 0.95 || ratio > 2.2) return false;
+    const Hm = quadHomography(q);
+    if (!Hm) return false;
+    let inside = 0, n = 0;                       // at least 70% of the card must be inside the frame
+    for (let i = 0; i < 5; i++) {
+      for (let j = 0; j < 5; j++) {
+        const u = 0.1 + 0.2 * i, v = 0.1 + 0.2 * j;
+        const den = Hm[6] * u + Hm[7] * v + 1;
+        const x = (Hm[0] * u + Hm[1] * v + Hm[2]) / den, y = (Hm[3] * u + Hm[4] * v + Hm[5]) / den;
+        n++;
+        if (x >= 0 && x < W && y >= 0 && y < H) inside++;
+      }
+    }
+    return inside / n >= 0.7;
+  }
+
+  // Straighten the card: resample the quad into an S x S ImageData (bilinear). Returns null on failure.
+  function warpQuad(ctx, q, S) {
+    const Hm = quadHomography(q);
+    if (!Hm) return null;
+    const W = ctx.canvas.width, Hh = ctx.canvas.height;
+    const xs = [q[0], q[2], q[4], q[6]], ys = [q[1], q[3], q[5], q[7]];
+    const bx0 = Math.max(0, Math.floor(Math.min(...xs)) - 1), by0 = Math.max(0, Math.floor(Math.min(...ys)) - 1);
+    const bx1 = Math.min(W, Math.ceil(Math.max(...xs)) + 1), by1 = Math.min(Hh, Math.ceil(Math.max(...ys)) + 1);
+    const bw = bx1 - bx0, bh = by1 - by0;
+    if (bw < 8 || bh < 8) return null;
+    const src = ctx.getImageData(bx0, by0, bw, bh).data;
+    const out = new ImageData(S, S);
+    const o = out.data;
+    const [a, b, c, d, e, f, g, h] = Hm;
+    for (let py = 0; py < S; py++) {
+      const v = (py + 0.5) / S;
+      for (let px = 0; px < S; px++) {
+        const u = (px + 0.5) / S;
+        const den = g * u + h * v + 1;
+        // continuous frame coords -> pixel-index space (pixel i has its centre at i + 0.5)
+        const sx = (a * u + b * v + c) / den - bx0 - 0.5;
+        const sy = (d * u + e * v + f) / den - by0 - 0.5;
+        const fx = Math.floor(sx), fy = Math.floor(sy);
+        const tx = sx - fx, ty = sy - fy;
+        const xa = Math.min(bw - 1, Math.max(0, fx)), xb = Math.min(bw - 1, Math.max(0, fx + 1));
+        const ya = Math.min(bh - 1, Math.max(0, fy)), yb = Math.min(bh - 1, Math.max(0, fy + 1));
+        const i00 = (ya * bw + xa) * 4, i10 = (ya * bw + xb) * 4, i01 = (yb * bw + xa) * 4, i11 = (yb * bw + xb) * 4;
+        const oo = (py * S + px) * 4;
+        for (let k = 0; k < 3; k++) {
+          o[oo + k] = (src[i00 + k] * (1 - tx) + src[i10 + k] * tx) * (1 - ty) +
+                      (src[i01 + k] * (1 - tx) + src[i11 + k] * tx) * ty + 0.5;
+        }
+        o[oo + 3] = 255;
+      }
+    }
+    return out;
+  }
+  // END quad-warp
+
   function normalizeCrop(ctx, w, h) {
     const img = ctx.getImageData(0, 0, w, h);
     const d = img.data;
@@ -489,6 +577,8 @@
       }
       const boxes = res.boxes.map((b) => ({
         x0: (b.x0 - ox) / s, y0: b.y0 / s, x1: (b.x1 - ox) / s, y1: b.y1 / s, score: b.score, cls: b.cls,
+        // card corners (video px), only when the detector model outputs them
+        quad: b.quad ? b.quad.map((v, i) => (i % 2 === 0 ? (v - ox) / s : v / s)) : null,
       }));
       this.dets = { key, time: now, boxes, vw, vh };
       this.ids.clear();
@@ -561,13 +651,23 @@
         this.crop.height = ID_SIZE;
         this.cropCtx = this.crop.getContext('2d', { willReadFrequently: true });
       }
-      const x0 = Math.max(0, b.x0);
-      const y0 = Math.max(0, b.y0);
-      const x1 = Math.min(this.snap.width, b.x1);
-      const y1 = Math.min(this.snap.height, b.y1);
-      if (x1 - x0 < 8 || y1 - y0 < 8) return { face: -1 };
-      this.cropCtx.imageSmoothingQuality = 'high';
-      this.cropCtx.drawImage(this.snap, x0, y0, x1 - x0, y1 - y0, 0, 0, ID_SIZE, ID_SIZE);
+      // Preferred: straighten the card with the 4 corners the detector found (perspective-correct,
+      // no background). Fallback (older det.onnx, or an implausible quad): the stretched box.
+      let straight = null;
+      if (b.quad && quadUsable(b.quad, this.snap.width, this.snap.height)) {
+        straight = warpQuad(this.snapCtx, b.quad, ID_SIZE);
+      }
+      if (straight) {
+        this.cropCtx.putImageData(straight, 0, 0);
+      } else {
+        const x0 = Math.max(0, b.x0);
+        const y0 = Math.max(0, b.y0);
+        const x1 = Math.min(this.snap.width, b.x1);
+        const y1 = Math.min(this.snap.height, b.y1);
+        if (x1 - x0 < 8 || y1 - y0 < 8) return { face: -1 };
+        this.cropCtx.imageSmoothingQuality = 'high';
+        this.cropCtx.drawImage(this.snap, x0, y0, x1 - x0, y1 - y0, 0, 0, ID_SIZE, ID_SIZE);
+      }
       normalizeCrop(this.cropCtx, ID_SIZE, ID_SIZE);
       const res = await send({ op: 'identify', image: this.crop.toDataURL('image/jpeg', 0.95) });
       return res.error ? { face: -1, error: res.error } : res;
